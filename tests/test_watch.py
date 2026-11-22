@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import subprocess
@@ -448,6 +449,60 @@ class WatchTests(unittest.TestCase):
                     self.assertEqual(result, 0)
                     self.assertIn(w.MALFORMED_NOTICE, output.getvalue())
                     self.assertIn("HISTORY_MESSAGE", output.getvalue())
+
+    def test_session_title_is_read_lazily_from_the_head(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "projects"
+            repo = Path(folder) / "repo"
+            repo.mkdir()
+            title = line("custom-title", customTitle="Renamed session")
+            path = session(root, w.project_key(repo), "main", repo, title)
+            # Discovery stops at the matching fields; the title is read on first label.
+            self.assertNotIn("title", w.read_head(path))
+            self.assertEqual(w.read_head(path, title=True)["title"], "Renamed session")
+            catalog = w.Catalog([root])
+            catalog.discover()
+            (log,) = catalog.matching([repo])
+            self.assertIn("Main session (Renamed session)", w.ConsoleView(plain=True).agent(log))
+
+    def test_history_skips_sessions_older_than_the_kept_entries(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "projects"
+            repo = Path(folder) / "repo"
+            repo.mkdir()
+            key = w.project_key(repo)
+            new = session(
+                root,
+                key,
+                "new",
+                repo,
+                assistant({"type": "text", "text": "NEW_MESSAGE"}, stop="end_turn"),
+            )
+            old = session(
+                root,
+                key,
+                "old",
+                repo,
+                assistant({"type": "text", "text": "OLD_MESSAGE"}, stop="end_turn"),
+            )
+            stamp = w.epoch("2026-10-03T14:00:00Z")
+            os.utime(new, (stamp + 3600, stamp + 3600))
+            os.utime(old, (stamp - 3600, stamp - 3600))
+            argv = [str(repo), "--log-root", str(root), "--duration", "0", "--plain"]
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                w.main(argv + ["--history", "1"])
+            self.assertIn("NEW_MESSAGE", output.getvalue())
+            self.assertNotIn("OLD_MESSAGE", output.getvalue())
+            # A skipped session jumps to its end and still follows new activity.
+            log = w.Log(old, {"session": "old"})
+            self.assertEqual(list(log.records(initial=True)), [])
+            self.assertEqual(log.offset, old.stat().st_size)
+            with old.open("ab") as f:
+                f.write(assistant({"type": "text", "text": "APPENDED"}, stop="end_turn"))
+            self.assertEqual(w.visible(list(log.records())[0])[0].body, "APPENDED")
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                w.main(argv + ["--history", "5"])
+            self.assertIn("OLD_MESSAGE", output.getvalue())
 
     def test_end_to_end_live_feed_discovers_new_subagent(self):
         with tempfile.TemporaryDirectory() as folder:

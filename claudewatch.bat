@@ -21,9 +21,10 @@ set "CLAUDEWATCH_TERMINAL_STARTED="
 echo Windows Terminal is unavailable. File paths will remain copyable in this console.
 :console
 title ClaudeWatch
+set "WATCH_CHECK=import sys; sys.exit(sys.version_info < (3, 11))"
 "%SystemRoot%\System32\where.exe" py.exe >nul 2>nul
 if errorlevel 1 goto findpython
-py.exe -3 -c "import sys; sys.exit(sys.version_info < (3, 11))" >nul 2>nul
+py.exe -3 -c "%WATCH_CHECK%" >nul 2>nul
 if errorlevel 1 goto findpython
 py.exe -3 -u "%~dp0claudewatch.py" --color on %*
 goto done
@@ -31,19 +32,17 @@ goto done
 set "WATCH_PYTHON="
 "%SystemRoot%\System32\where.exe" python.exe >nul 2>nul
 if errorlevel 1 goto localpython
-python.exe -c "import sys; sys.exit(sys.version_info < (3, 11))" >nul 2>nul
+python.exe -c "%WATCH_CHECK%" >nul 2>nul
 if errorlevel 1 goto localpython
 set "WATCH_PYTHON=python.exe"
 goto run
 :localpython
 for /d %%D in ("%USERPROFILE%\AppData\Local\Programs\Python\Python3*") do if exist "%%~D\python.exe" (
-    "%%~D\python.exe" -c "import sys; sys.exit(sys.version_info < (3, 11))" >nul 2>nul
+    "%%~D\python.exe" -c "%WATCH_CHECK%" >nul 2>nul
     if not errorlevel 1 set "WATCH_PYTHON=%%~D\python.exe"
 )
 if not defined WATCH_PYTHON goto missing
 :run
-"%WATCH_PYTHON%" -c "import sys; sys.exit(sys.version_info < (3, 11))" >nul 2>nul
-if errorlevel 1 goto missing
 "%WATCH_PYTHON%" -u "%~dp0claudewatch.py" --color on %*
 :done
 set "WATCH_EXIT=%ERRORLEVEL%"

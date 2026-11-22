@@ -2,8 +2,10 @@
 
 import argparse
 import collections
+import functools
 import heapq
 import hashlib
+import itertools
 import datetime as dt
 import json
 import os
@@ -46,6 +48,19 @@ DENIALS = {
 }
 SYSTEM_TAGS = r"<(?:local-command-|command-|bash-std|system|user-memory|task-)"
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".tif", ".tiff")
+AGENT_TOOLS = ("Agent", "Task")
+JSON_ERRORS = (ValueError, UnicodeError, RecursionError)
+MD_LINK = re.compile(r"!?\[([^\]\n]*)\]\((?:<([^>]+)>|([^\s)]+))\)")
+LINE_SUFFIX = re.compile(r":\d+(?::\d+)?$")
+# One search finds every character clean() would change, so clean text skips the rewrites.
+UNSAFE_CHARS = re.compile(r"[\ud800-\udfff\x00-\x08\x0b-\x1f\x7f-\x9f]")
+FIELD_LABELS = {
+    "file_path": "File",
+    "old_string": "Replace",
+    "new_string": "With",
+    "subagent_type": "Agent type",
+    "run_in_background": "Background",
+}
 
 
 class Event(NamedTuple):
@@ -60,6 +75,8 @@ class Event(NamedTuple):
 
 def clean(value):
     text = str(value)
+    if not UNSAFE_CHARS.search(text):
+        return text
     text = re.sub(r"[\ud800-\udfff]", "\ufffd", text)
     # Recorded commands/results are data: do not let escape sequences control the terminal.
     text = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", text)
@@ -86,6 +103,25 @@ def project_key(path):
     return re.sub(r"[^A-Za-z0-9]", "-", str(path))
 
 
+def str_or(value, default=""):
+    return value if isinstance(value, str) and value else default
+
+
+def attachment_note(kind):
+    return f"[{kind.title()} attachment; view it in Claude Code]"
+
+
+_MISSING_JSON = object()
+
+
+def parse_json(text, default=None):
+    """Parse JSON text; return `default` when it is not valid JSON."""
+    try:
+        return json.loads(text)
+    except JSON_ERRORS:
+        return default
+
+
 def text_parts(value):
     if isinstance(value, str):
         return value
@@ -93,7 +129,7 @@ def text_parts(value):
         return "\n".join(filter(None, (text_parts(x) for x in value)))
     if isinstance(value, dict):
         if value.get("type") in ("image", "document"):
-            return f"[{value['type'].title()} attachment; view it in Claude Code]"
+            return attachment_note(value["type"])
         for key in ("text", "content"):
             if key in value:
                 return text_parts(value[key])
@@ -102,10 +138,10 @@ def text_parts(value):
 
 def show_value(value):
     if isinstance(value, str):
-        try:
-            value = json.loads(value)
-        except (ValueError, RecursionError):
+        parsed = parse_json(value, _MISSING_JSON)
+        if parsed is _MISSING_JSON:
             return value
+        value = parsed
     return json.dumps(value, ensure_ascii=False, indent=2)
 
 
@@ -176,10 +212,7 @@ def _visible(record, thinking, prompts):
             elif block_type == "text" and block.get("text"):
                 events.append(Event("MESSAGE " + phase, block["text"]))
             elif block_type in ("tool_use", "server_tool_use"):
-                name = block.get("name")
-                name = name if isinstance(name, str) and name else "tool"
-                call = block.get("id")
-                call = call if isinstance(call, str) else ""
+                name, call = str_or(block.get("name"), "tool"), str_or(block.get("id"))
                 events.append(Event("ACTION", show_value(block.get("input", {})), name, call))
         return events
     if kind == "user":
@@ -191,8 +224,7 @@ def _visible(record, thinking, prompts):
                 if block.get("type") == "tool_result":
                     text = text_parts(block.get("content", ""))
                     text = re.sub(r"</?tool_use_error>", "", text)
-                    call = block.get("tool_use_id")
-                    call = call if isinstance(call, str) else ""
+                    call = str_or(block.get("tool_use_id"))
                     severity = result_severity(record, block, text)
                     events.append(Event("RESULT", text, call=call, severity=severity))
             if events:
@@ -240,9 +272,25 @@ def _visible(record, thinking, prompts):
     return []
 
 
-def read_head(path):
-    """Collect display and matching metadata from the start of a transcript, never prompts."""
+HEAD_FIELDS = (
+    ("cwd", "cwd"),
+    ("sessionId", "session"),
+    ("agentId", "agent_id"),
+    ("timestamp", "timestamp"),
+)
+
+
+def read_head(path, title=False):
+    """Collect display and matching metadata from the start of a transcript, never prompts.
+
+    Discovery reads thousands of heads, so it stops at the matching fields. A session title
+    is needed only for labelled sessions; `title=True` scans the whole head for it.
+    """
     meta = {}
+    # Main sessions never record agentId; do not keep parsing lines to look for it.
+    needed = {dst for _, dst in HEAD_FIELDS}
+    if path.parent.name != "subagents":
+        needed.discard("agent_id")
     try:
         with path.open("rb") as f:
             budget = HEAD_BYTES
@@ -251,22 +299,19 @@ def read_head(path):
                 budget -= len(line)
                 if not line.endswith(b"\n") or budget <= 0:
                     break
-                try:
-                    row = json.loads(line)
-                except (ValueError, UnicodeError, RecursionError):
+                # Once the fields are known, only a title record can still add metadata.
+                if needed <= meta.keys() and b'"custom-title"' not in line:
                     continue
+                row = parse_json(line)
                 if not isinstance(row, dict):
                     continue
-                for src, dst in (
-                    ("cwd", "cwd"),
-                    ("sessionId", "session"),
-                    ("agentId", "agent_id"),
-                    ("timestamp", "timestamp"),
-                ):
+                for src, dst in HEAD_FIELDS:
                     if isinstance(row.get(src), str) and dst not in meta:
                         meta[dst] = row[src]
                 if row.get("type") == "custom-title" and isinstance(row.get("customTitle"), str):
                     meta["title"] = row["customTitle"]
+                if not title and needed <= meta.keys():
+                    break
     except OSError:
         pass
     return meta
@@ -275,8 +320,8 @@ def read_head(path):
 class Log:
     """One transcript cursor with minimal metadata; reads only complete bounded records."""
 
-    def __init__(self, path, meta):
-        self.path = path
+    def __init__(self, path, meta, mtime=0.0):
+        self.path, self.mtime = path, mtime
         self.meta = {
             k: meta[k]
             for k in (
@@ -302,6 +347,16 @@ class Log:
         self.offset = 0
         self.discarding = False
         self.label = ("subagent " if self.subagent else "main ") + self.id
+        self.title_checked = "title" in self.meta or self.subagent
+
+    def title(self):
+        """Read a main session's custom title once, when the session is first labelled."""
+        if not self.title_checked:
+            self.title_checked = True
+            title = read_head(self.path, title=True).get("title")
+            if isinstance(title, str):
+                self.meta["title"] = title
+        return self.meta.get("title", "")
 
     def records(self, initial=False, replay=False):
         # Offset advances only over complete lines; partial UTF-8/JSON is retried.
@@ -310,7 +365,16 @@ class Log:
             if size < self.offset:
                 self.offset = 0
                 self.discarding = False
+            # The live loop polls every matching log each second; skip unchanged files.
+            if not initial and size == self.offset:
+                return
             with self.path.open("rb") as f:
+                if initial and not replay and size:
+                    # Skipping history: jump to the end instead of scanning the tail line by line.
+                    f.seek(size - 1)
+                    if f.read(1) == b"\n":
+                        self.offset, self.discarding = size, False
+                        return
                 if initial:
                     f.seek(max(0, size - TAIL_BYTES))
                     if f.tell():
@@ -338,17 +402,14 @@ class Log:
                     self.offset = f.tell()
                     if initial and not replay:
                         continue
-                    try:
-                        record = json.loads(line)
-                    except (ValueError, UnicodeError, RecursionError):
-                        record = None
+                    record = parse_json(line)
                     if isinstance(record, dict):
                         if not self.meta.get("cwd") and isinstance(record.get("cwd"), str):
                             self.meta["cwd"] = record["cwd"]
                         yield record
                     else:
                         yield {"type": "viewer_notice", "text": MALFORMED_NOTICE}
-        except (OSError, PermissionError):
+        except OSError:
             return
 
 
@@ -359,63 +420,72 @@ class Catalog:
         self.roots, self.logs = roots, {}
 
     def discover(self):
-        def scan_paths():
-            for root in self.roots:
-                for folder, _, files in os.walk(root):
-                    for name in files:
-                        if name.endswith(".jsonl"):
-                            path = Path(folder) / name
-                            try:
-                                yield (path.stat().st_mtime, str(path), path)
-                            except OSError:
-                                continue
+        def scan(folder):
+            # scandir reuses the directory listing's file data; Windows needs no extra stat.
+            try:
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                yield from scan(entry.path)
+                            elif entry.name.endswith(".jsonl"):
+                                yield entry.stat().st_mtime, entry.path
+                        except OSError:
+                            continue
+            except OSError:
+                return
 
-        recent = heapq.nlargest(MAX_SESSIONS, scan_paths())
-        allowed = {entry[2] for entry in recent}
+        recent = heapq.nlargest(MAX_SESSIONS, (x for root in self.roots for x in scan(root)))
+        recent = [(mtime, Path(path)) for mtime, path in recent]
+        allowed = {path for _, path in recent}
         self.logs = {p: log for p, log in self.logs.items() if p in allowed}
-        for _, _, path in recent:
+        for mtime, path in recent:
             log = self.logs.get(path)
             if log is not None:
                 # A brand-new session may not have written its working folder yet.
-                if not log.meta.get("cwd") and not log.offset:
+                if not log.meta.get("cwd") and not log.offset and mtime != log.mtime:
                     cwd = read_head(path).get("cwd")
                     if cwd:
                         log.meta["cwd"] = cwd
+                log.mtime = mtime
                 continue
             meta = read_head(path)
             if path.parent.name == "subagents":
                 try:
-                    side = path.with_name(path.stem + ".meta.json")
-                    with side.open("rb") as f:
-                        extra = json.loads(f.read(64 * 1024))
-                    if isinstance(extra, dict):
-                        for src, dst in (
-                            ("agentType", "agent_type"),
-                            ("description", "description"),
-                        ):
-                            if isinstance(extra.get(src), str):
-                                meta[dst] = extra[src]
-                except (OSError, ValueError, UnicodeError, RecursionError):
-                    pass
-            self.logs[path] = Log(path, meta)
+                    with path.with_name(path.stem + ".meta.json").open("rb") as f:
+                        extra = parse_json(f.read(64 * 1024))
+                except OSError:
+                    extra = None
+                if isinstance(extra, dict):
+                    for src, dst in (("agentType", "agent_type"), ("description", "description")):
+                        if isinstance(extra.get(src), str):
+                            meta[dst] = extra[src]
+            self.logs[path] = Log(path, meta, mtime)
 
     def matching(self, folders):
         keys = {project_key(folder) for folder in folders}
+        roots = [norm(folder) for folder in folders]
 
         def direct(log):
             cwd = log.meta.get("cwd")
             if cwd:
-                return any(under(cwd, folder) for folder in folders)
+                path = norm(cwd)
+                return any(path == root or path.startswith(root + os.sep) for root in roots)
             # Without a recorded folder, fall back to Claude Code's project directory name.
             return log.project in keys
 
-        matched = {log.id for log in self.logs.values() if direct(log)}
+        children = collections.defaultdict(list)
+        for log in self.logs.values():
+            if log.parent:
+                children[log.parent].append(log.id)
         # Include subagents even if they work in another checkout or temporary directory.
-        while True:
-            added = {log.id for log in self.logs.values() if log.parent in matched}
-            if added <= matched:
-                break
-            matched.update(added)
+        matched = {log.id for log in self.logs.values() if direct(log)}
+        pending = list(matched)
+        while pending:
+            for child in children.pop(pending.pop(), ()):
+                if child not in matched:
+                    matched.add(child)
+                    pending.append(child)
         return [log for log in self.logs.values() if log.id in matched]
 
 
@@ -469,10 +539,12 @@ def pick_folder(catalog):
     recent = {}
     for log in catalog.logs.values():
         cwd = log.meta.get("cwd")
-        if cwd and not log.subagent and Path(cwd).is_dir():
+        if cwd and not log.subagent:
             stamp = str(log.meta.get("timestamp", ""))
             recent[cwd] = max(recent.get(cwd, ""), stamp)
-    choices = sorted(recent, key=recent.get, reverse=True)[:15]
+    # Check folders newest first and stop at 15 instead of checking every session's folder.
+    ranked = (cwd for cwd in sorted(recent, key=recent.get, reverse=True) if Path(cwd).is_dir())
+    choices = list(itertools.islice(ranked, 15))
     print("\nChoose a project (recent Claude Code folders):\n")
     for n, folder in enumerate(choices, 1):
         print(f"  {n:2}. {clean(folder)}")
@@ -504,15 +576,30 @@ def pick_folder(catalog):
         print("That folder does not exist. Try again.")
 
 
+def parse_time(stamp):
+    """Return an aware or naive datetime for an ISO record timestamp, or None."""
+    if not isinstance(stamp, str):
+        return None
+    try:
+        return dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def epoch(stamp):
+    moment = parse_time(stamp)
+    try:
+        return moment.timestamp() if moment else None
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def local_time(stamp):
     if not isinstance(stamp, str):
         return ""
+    moment = parse_time(stamp)
     try:
-        return (
-            dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-            .astimezone()
-            .strftime("%H:%M:%S")
-        )
+        return moment.astimezone().strftime("%H:%M:%S") if moment else clean(stamp)
     except (ValueError, OverflowError, OSError):
         return clean(stamp)
 
@@ -522,10 +609,7 @@ def readable(value, level=0):
     if level > 12:
         return show_value(value)
     if isinstance(value, str):
-        try:
-            parsed = json.loads(value)
-        except (ValueError, RecursionError):
-            return value
+        parsed = parse_json(value)
         if isinstance(parsed, (dict, list)):
             return readable(parsed, level + 1)
         return value
@@ -535,18 +619,12 @@ def readable(value, level=0):
         if value.get("type") in ("text", "output_text", "input_text"):
             return readable(value.get("text", ""), level + 1)
         if value.get("type") in ("image", "audio", "document"):
-            return f"[{value['type'].title()} attachment; view it in Claude Code]"
+            return attachment_note(value["type"])
         parts = []
         for key, item in value.items():
             if key in ("annotations", "_meta", "signature"):
                 continue
-            label = {
-                "file_path": "File",
-                "old_string": "Replace",
-                "new_string": "With",
-                "subagent_type": "Agent type",
-                "run_in_background": "Background",
-            }.get(key, key.replace("_", " ").capitalize())
+            label = FIELD_LABELS.get(key, key.replace("_", " ").capitalize())
             body = readable(item, level + 1)
             if key in ("output", "content", "text", "input", "arguments"):
                 parts.append(body)
@@ -558,11 +636,11 @@ def readable(value, level=0):
     return str(value)
 
 
-def file_references(text, cwd):
+def file_references(text, cwd, images_only=False):
     """Resolve explicit references to existing local files; never open anything."""
     candidates = []
-    for match in re.finditer(r"!?\[[^\]\n]*\]\((?:<([^>]+)>|([^\s)]+))\)", text):
-        candidates.append(match.group(1) or match.group(2))
+    for match in MD_LINK.finditer(text):
+        candidates.append(match.group(2) or match.group(3))
     candidates.extend(re.findall(r"`([^`\n]+)`", text))
     candidates.extend(m.group(2) for m in re.finditer(r"""(["'])([^\n]*?)\1""", text))
     for line in text.splitlines():
@@ -577,11 +655,14 @@ def file_references(text, cwd):
     )
     found = []
     seen = set()
-    for candidate in candidates[:2048]:
+    # The extractors overlap; check each distinct spelling once, in first-seen order.
+    for candidate in dict.fromkeys(candidates[:2048]):
         candidate = candidate.strip().strip('`<>"').rstrip(".,;")
         if len(candidate) > 4096:
             continue
-        candidate = re.sub(r":\d+(?::\d+)?$", "", candidate)
+        candidate = LINE_SUFFIX.sub("", candidate)
+        if images_only and not candidate.lower().endswith(IMAGE_EXT):
+            continue
         if candidate.startswith("file:"):
             try:
                 uri = urlsplit(candidate)
@@ -616,14 +697,19 @@ def file_references(text, cwd):
             target = path.resolve()
             if str(target).startswith(("\\\\", "//")):
                 continue
-            if target.is_file() and norm(target) not in seen:
-                seen.add(norm(target))
+            key = norm(target)
+            if key not in seen and target.is_file():
+                seen.add(key)
                 found.append(Path(os.path.normpath(path)))
                 if len(found) >= 128:
                     break
         except (OSError, ValueError):
             continue
     return found
+
+
+def is_image(path):
+    return path.suffix.lower() in IMAGE_EXT
 
 
 def tool_label(name):
@@ -634,11 +720,10 @@ def tool_label(name):
     return name
 
 
+@functools.lru_cache(maxsize=32)
 def arguments(body):
-    try:
-        args = json.loads(body)
-    except (ValueError, RecursionError):
-        return {}
+    """Parse tool arguments once per body; callers read the shared dict and never change it."""
+    args = parse_json(body)
     return args if isinstance(args, dict) else {}
 
 
@@ -662,7 +747,7 @@ def action_summary(args):
 
 def coordination_text(name, args):
     """Turn agent coordination calls into the message a person would want to read."""
-    if name in ("Agent", "Task"):
+    if name in AGENT_TOOLS:
         target = args.get("subagent_type") or "general-purpose"
         head = f"To: {target}"
         if args.get("description"):
@@ -742,6 +827,27 @@ class ConsoleView:
         "Error": "1;91",
         "Attention": "33",
     }
+    TITLES = {
+        "PROMPT": "Prompt",
+        "THINKING": "Thinking",
+        "MESSAGE progress": "Progress",
+        "MESSAGE answer": "Answer",
+        "ACTION": "Action",
+        "RESULT": "Output",
+        "AGENT MESSAGE": "Agent message",
+        "AGENT ACTIVITY": "Agent activity",
+        "PLAN": "Plan",
+        "STATUS": "Status",
+    }
+    # One-line focus entries use their own short titles.
+    LINE_COLORS = {
+        "Action": "33",
+        "Result": "90",
+        "Files": "35",
+        "Agent": "95",
+        "ATTENTION": "33",
+        "ERROR": "1;91",
+    }
 
     def __init__(
         self,
@@ -801,11 +907,15 @@ class ConsoleView:
             return label
         return f"\x1b]8;;{path.as_uri()}\x1b\\{label}\x1b]8;;\x1b\\"
 
+    def link_or_path(self, path, label):
+        """Show the short label as a link, or the full copyable path without links."""
+        return self.hyperlink(path, label if self.links else str(path))
+
     def linked_text(self, text, paths, cwd):
         """Protect filename spans while wrapping and remove redundant standalone links."""
         tokens, aliases = {}, {}
         name_counts = collections.Counter(path.name for path in paths)
-        for index, path in enumerate(paths[:128]):
+        for index, path in enumerate(paths):
             token = "\ue000" + str(index).zfill(max(4, len(path.name) - 2)) + "\ue001"
             tokens[token] = (path, path.name)
             for alias in (str(path), path.as_posix(), path.as_uri()):
@@ -821,13 +931,14 @@ class ConsoleView:
                 pass
 
         def markdown(match):
-            target = (match.group(2) or match.group(3)).strip()
-            target = re.sub(r":\d+(?::\d+)?$", "", target)
+            target = LINE_SUFFIX.sub("", (match.group(2) or match.group(3)).strip())
             return aliases.get(target, match.group(0))
 
-        text = re.sub(r"!?\[([^\]\n]*)\]\((?:<([^>]+)>|([^\s)]+))\)", markdown, text)
-        if aliases:
-            pattern = "|".join(re.escape(x) for x in sorted(aliases, key=len, reverse=True))
+        text = MD_LINK.sub(markdown, text)
+        # Build the alternation only from aliases the text contains; most entries have few.
+        present = [x for x in aliases if x in text]
+        if present:
+            pattern = "|".join(re.escape(x) for x in sorted(present, key=len, reverse=True))
             text = re.sub(
                 r"(?<![\w])(?:" + pattern + r")(?![\w])", lambda m: aliases[m.group(0)], text
             )
@@ -842,7 +953,7 @@ class ConsoleView:
 
     def expand_links(self, text, tokens):
         for token, (path, label) in tokens.items():
-            text = text.replace(token, self.hyperlink(path, label if self.links else str(path)))
+            text = text.replace(token, self.link_or_path(path, label))
         return text
 
     def is_duplicate(self, log, record, event):
@@ -866,12 +977,16 @@ class ConsoleView:
             + (" · Ctrl+click to open" if self.links else " · copy a path to open")
         )
         for path in paths:
-            kind = "Image" if path.suffix.lower() in IMAGE_EXT else "File"
+            kind = "Image" if is_image(path) else "File"
             print("  " + self.paint(kind + "  ", "36") + self.hyperlink(path, path.name))
             self.notice("        " + str(path))
 
     def paint(self, text, color):
         return f"\x1b[{color}m{text}\x1b[0m" if self.color else text
+
+    def tag(self, log):
+        self.agent(log)
+        return self.tags[log.id]
 
     def agent(self, log):
         if log.id not in self.tags:
@@ -888,8 +1003,8 @@ class ConsoleView:
                     name += f" ({description[:48]})"
             else:
                 name = "Main session"
-                if log.meta.get("title"):
-                    name += f" ({log.meta['title'][:48]})"
+                if log.title():
+                    name += f" ({log.title()[:48]})"
             self.names[log.id] = clean(name)
         return self.tags[log.id] + "  " + self.names[log.id]
 
@@ -901,7 +1016,7 @@ class ConsoleView:
         limit = limit or max(20, self.width - 24)
         return text if len(text) <= limit else text[: limit - 1] + "…"
 
-    def translate(self, log, record, event):
+    def translate(self, log, event):
         """Track tool names across calls/results and convert coordination into messages."""
         key = (log.id, event.call)
         if event.kind == "ACTION":
@@ -928,14 +1043,14 @@ class ConsoleView:
             if name in PLAN_TOOLS:
                 return True
             # Agent reports and the user's answers are conversation; other results are receipts.
-            if name in ("Agent", "Task") and result.get("status") == "completed":
+            if name in AGENT_TOOLS and result.get("status") == "completed":
                 return False
             if name == "AskUserQuestion":
                 return False
         if kind in ("PROMPT", "THINKING", "AGENT MESSAGE", "PLAN") or kind.startswith("MESSAGE"):
             return False
         stamp = local_time(record.get("timestamp"))
-        tag = self.agent(log).split("  ", 1)[0]
+        tag = self.tag(log)
         content = clean(readable(body)).strip()
         lines = content.splitlines()
         if kind == "STATUS" and not severity:
@@ -977,7 +1092,7 @@ class ConsoleView:
         elif kind == "RESULT":
             title = "Result"
             summary = label
-            if name in ("Agent", "Task") and result.get("status") == "async_launched":
+            if name in AGENT_TOOLS and result.get("status") == "async_launched":
                 summary += " · launched in background"
             elif result.get("returnCodeInterpretation"):
                 summary += " · " + str(result["returnCodeInterpretation"])
@@ -985,16 +1100,11 @@ class ConsoleView:
         else:
             title, summary = "Activity", lines[0] if lines else "Recorded"
         limit = max(20, self.width - len(f"  {stamp}  {tag}  {title}: "))
-        paths = file_references(content, log.meta.get("cwd"))
-        summary, tokens = self.linked_text(self.short(summary, limit), paths, log.meta.get("cwd"))
-        color = {
-            "Action": "33",
-            "Result": "90",
-            "Files": "35",
-            "Agent": "95",
-            "ATTENTION": "33",
-            "ERROR": "1;91",
-        }.get(title, "90")
+        cwd = log.meta.get("cwd")
+        # A routine result shows only a count line, so its body matters only for image links.
+        paths = file_references(content, cwd, images_only=kind == "RESULT" and not severity)
+        summary, tokens = self.linked_text(self.short(summary, limit), paths, cwd)
+        color = self.LINE_COLORS.get(title, "90")
         print(
             self.paint(f"  {stamp}  ", "90")
             + self.paint(tag, "1")
@@ -1012,8 +1122,8 @@ class ConsoleView:
             )
         linked_paths = {path for token, (path, _) in tokens.items() if token in summary}
         for path in paths:
-            if path.suffix.lower() in IMAGE_EXT and path not in linked_paths:
-                print("    Image: " + self.hyperlink(path, path.name if self.links else str(path)))
+            if is_image(path) and path not in linked_paths:
+                print("    Image: " + self.link_or_path(path, path.name))
         return True
 
     def emit(self, log, record, event):
@@ -1037,33 +1147,22 @@ class ConsoleView:
             print(clean(event.body), flush=True)
             self.attachments(clean(readable(event.body)), log)
             return
-        event = self.translate(log, record, event)
+        event = self.translate(log, event)
         if not self.details and self.focused(log, record, event):
             return
         kind = event.kind
-        title = {
-            "PROMPT": "Prompt",
-            "THINKING": "Thinking",
-            "MESSAGE progress": "Progress",
-            "MESSAGE answer": "Answer",
-            "ACTION": "Action",
-            "RESULT": "Output",
-            "AGENT MESSAGE": "Agent message",
-            "AGENT ACTIVITY": "Agent activity",
-            "PLAN": "Plan",
-            "STATUS": "Status",
-        }.get(kind, "Message")
+        title = self.TITLES.get(kind, "Message")
         detail = ""
         if kind in ("ACTION", "RESULT", "AGENT MESSAGE", "AGENT ACTIVITY") and event.name:
             detail = tool_label(event.name)
-        if kind == "RESULT" and event.name in ("Agent", "Task") and not event.severity:
+        if kind == "RESULT" and event.name in AGENT_TOOLS and not event.severity:
             title, detail = "Agent message", "report"
         if event.severity:
             detail = (title + (" · " + detail if detail else "")).lower()
             title = "Error" if event.severity == "error" else "Attention"
         content = clean(readable(event.body)).strip()
-        paths = file_references(content, log.meta.get("cwd"))
-        content, tokens = self.linked_text(content, paths, log.meta.get("cwd"))
+        cwd = log.meta.get("cwd")
+        content, tokens = self.linked_text(content, file_references(content, cwd), cwd)
         color = self.COLORS.get(title, "36")
         stamp = local_time(record.get("timestamp"))
         if title == "Status":
@@ -1098,8 +1197,26 @@ class ConsoleView:
         # Link artifacts outside the text preview exactly once, without another file list.
         for token, (path, label) in tokens.items():
             if token in content and token not in displayed:
-                print("    File: " + self.hyperlink(path, label if self.links else str(path)))
+                print("    File: " + self.link_or_path(path, label))
         print(flush=True)
+
+
+def history_record(record):
+    """Keep only the record fields ConsoleView reads, so the history backlog stays small.
+
+    Add a field here when ConsoleView.emit starts reading it, or history replay will miss it.
+    """
+    context = {"timestamp": record.get("timestamp") or ""}
+    if isinstance(record.get("toolDenialKind"), str):
+        context["toolDenialKind"] = record["toolDenialKind"]
+    result = record.get("toolUseResult")
+    if isinstance(result, dict):
+        context["toolUseResult"] = {
+            k: result[k]
+            for k in ("status", "interrupted", "returnCodeInterpretation")
+            if k in result
+        }
+    return context
 
 
 def main(argv=None):
@@ -1199,32 +1316,24 @@ def main(argv=None):
     backlog = []
     history_size = 0
     serial = 0
-    matching = sorted(
-        catalog.matching(folders), key=lambda log: (log.subagent, -log.path.stat().st_mtime)
-    )
+    matching = sorted(catalog.matching(folders), key=lambda log: (log.subagent, -log.mtime))
     print(f"\n  {len(matching)} saved sessions found (includes historical sessions).")
     for n, log in enumerate(matching):
         tracked.add(log.path)
         label = view.agent(log)
         if args.raw or n < 8:
             print(f"    {clean(log.label) if args.raw else label}")
-        for record in log.records(initial=True, replay=args.history > 0):
+        # A file last written before the oldest kept entry cannot add newer entries.
+        oldest = epoch(backlog[0][0]) if len(backlog) >= args.history > 0 else None
+        replay = args.history > 0 and (oldest is None or log.mtime + 60 >= oldest)
+        for record in log.records(initial=True, replay=replay):
             for event in visible(record, **show):
                 if event.kind == "VIEWER NOTICE":
                     view.emit(log, record, event)
                     continue
                 # Startup history has count AND text budgets; never keep full raw records.
                 body = preview(event, 16384)
-                context = {"timestamp": record.get("timestamp") or ""}
-                if isinstance(record.get("toolDenialKind"), str):
-                    context["toolDenialKind"] = record["toolDenialKind"]
-                result = record.get("toolUseResult")
-                if isinstance(result, dict):
-                    context["toolUseResult"] = {
-                        k: result[k]
-                        for k in ("status", "interrupted", "returnCodeInterpretation")
-                        if k in result
-                    }
+                context = history_record(record)
                 serial += 1
                 item = (context["timestamp"], serial, log, context, event._replace(body=body))
                 heapq.heappush(backlog, item)
